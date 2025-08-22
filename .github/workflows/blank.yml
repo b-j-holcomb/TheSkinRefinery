@@ -1,0 +1,698 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Gift, Coins, QrCode, LogIn, User, CheckCircle2, XCircle, Plus, Trash2, Settings, ShieldCheck, LogOut, ClipboardCopy, Save } from "lucide-react";
+import QRCode from "qrcode.react";
+
+/**
+ * Skin Refinery Rewards – self-contained prototype
+ * -------------------------------------------------
+ * What you get:
+ * - Patient sign-in with phone (or email) – persisted in localStorage
+ * - Points balance & history
+ * - Redeem rewards → generates a one-time QR/code with 10‑minute expiry
+ * - Admin dashboard (PIN: 2468) to add points, approve/cancel redemptions, and manage rewards
+ * - Export/Import JSON to move data to a real backend later (e.g., Supabase/Firebase)
+ *
+ * Safe to try right here. To reset data, use the Settings → Reset demo data button.
+ */
+
+// ---- Local Storage helpers ----
+const LS = {
+  users: "sr_rewards_users",
+  rewards: "sr_rewards_rewards",
+  redemptions: "sr_rewards_redemptions",
+  currentUser: "sr_rewards_currentUser",
+  brand: "sr_rewards_brand",
+};
+const now = () => Date.now();
+
+function load(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v ? JSON.parse(v) : fallback;
+  } catch (e) {
+    return fallback;
+  }
+}
+function save(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+// ---- Seed data ----
+const defaultRewards = [
+  {
+    id: "r1",
+    name: "$25 Off Any Service",
+    cost: 250,
+    description: "Use on injectables, facials, or lasers.",
+    active: true,
+  },
+  {
+    id: "r2",
+    name: "Free Lip Flip (Xeomin/Botox)",
+    cost: 400,
+    description: "Subtle upper lip pop. Provider eligibility & medical screening apply.",
+    active: true,
+  },
+  {
+    id: "r3",
+    name: "$50 Off Signature Facial",
+    cost: 500,
+    description: "Glow-up facial with extractions & massage.",
+    active: true,
+  },
+  {
+    id: "r4",
+    name: "10% Off Skincare Retail",
+    cost: 300,
+    description: "Applies to in-stock medical-grade products.",
+    active: true,
+  },
+];
+
+function uid(prefix = "SR") {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 8)
+    .toUpperCase()}`;
+}
+
+const EXPIRY_MINUTES = 10; // QR/code expiry
+const ADMIN_PIN = "2468"; // demo-only
+
+// ---- Tiny Design System ----
+function Button({ className = "", children, ...props }) {
+  return (
+    <button
+      className={`px-4 py-2 rounded-2xl shadow-sm border border-neutral-200 hover:shadow transition active:scale-[.99] ${className}`}
+      {...props}
+    >
+      {children}
+    </button>
+  );
+}
+function Input({ className = "", ...props }) {
+  return (
+    <input
+      className={`w-full px-3 py-2 rounded-xl border border-neutral-300 focus:outline-none focus:ring-2 focus:ring-black/10 ${className}`}
+      {...props}
+    />
+  );
+}
+function Card({ className = "", children }) {
+  return (
+    <div className={`rounded-2xl border border-neutral-200 shadow-sm p-4 bg-white ${className}`}>{children}</div>
+  );
+}
+function Pill({ children, className = "" }) {
+  return (
+    <span className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded-full bg-neutral-100 border border-neutral-200 ${className}`}>
+      {children}
+    </span>
+  );
+}
+
+// ---- Data Shapes (for reference) ----
+// User: { id, handle (phone/email), name, points, createdAt }
+// Reward: { id, name, cost, description, active }
+// Redemption: { id, userId, rewardId, code, status: 'pending'|'completed'|'canceled'|'expired', createdAt, expiresAt, completedAt? }
+
+export default function App() {
+  const [brand, setBrand] = useState(() => load(LS.brand, {
+    name: "The Skin Refinery Rewards",
+    address: "121 Market St E, Fayetteville, TN 37334",
+    phone: "931-330-2001",
+  }));
+
+  const [users, setUsers] = useState(() => load(LS.users, []));
+  const [rewards, setRewards] = useState(() => load(LS.rewards, defaultRewards));
+  const [redemptions, setRedemptions] = useState(() => load(LS.redemptions, []));
+  const [currentUserId, setCurrentUserId] = useState(() => load(LS.currentUser, null));
+  const [tab, setTab] = useState("patient");
+  const [adminMode, setAdminMode] = useState(false);
+  const [showQR, setShowQR] = useState(null); // redemption object
+
+  // persist
+  useEffect(() => save(LS.users, users), [users]);
+  useEffect(() => save(LS.rewards, rewards), [rewards]);
+  useEffect(() => save(LS.redemptions, redemptions), [redemptions]);
+  useEffect(() => save(LS.currentUser, currentUserId), [currentUserId]);
+  useEffect(() => save(LS.brand, brand), [brand]);
+
+  // auto-expire redemptions on render
+  useEffect(() => {
+    const updated = redemptions.map((r) => {
+      if (r.status === "pending" && now() > r.expiresAt) {
+        return { ...r, status: "expired" };
+      }
+      return r;
+    });
+    if (JSON.stringify(updated) !== JSON.stringify(redemptions)) setRedemptions(updated);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const currentUser = useMemo(() => users.find((u) => u.id === currentUserId) || null, [users, currentUserId]);
+
+  function signIn(handle, name) {
+    const existing = users.find((u) => u.handle === handle);
+    if (existing) {
+      setCurrentUserId(existing.id);
+      return existing;
+    }
+    const nu = { id: uid("USR"), handle, name: name || "", points: 0, createdAt: now() };
+    const next = [...users, nu];
+    setUsers(next);
+    setCurrentUserId(nu.id);
+    return nu;
+  }
+
+  function addPoints(userId, delta, note = "") {
+    setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, points: Math.max(0, (u.points || 0) + delta) } : u)));
+    // Optionally, store a lightweight history entry via a dummy redemption record with status 'completed' & 0-cost
+    const hist = {
+      id: uid("HIST"),
+      userId,
+      rewardId: null,
+      code: `ADJ-${Math.abs(delta)}-${Date.now()}`,
+      status: "completed",
+      createdAt: now(),
+      expiresAt: now(),
+      completedAt: now(),
+      note: note || (delta >= 0 ? `+${delta} points` : `${delta} points`),
+    };
+    setRedemptions((prev) => [hist, ...prev]);
+  }
+
+  function createRedemption(userId, reward) {
+    const user = users.find((u) => u.id === userId);
+    if (!user) return;
+    if ((user.points || 0) < reward.cost) return alert("Not enough points for this reward.");
+
+    // deduct points
+    addPoints(userId, -reward.cost, `Redeem: ${reward.name}`);
+
+    const r = {
+      id: uid("RR"),
+      userId,
+      rewardId: reward.id,
+      code: uid("CODE"),
+      status: "pending",
+      createdAt: now(),
+      expiresAt: now() + EXPIRY_MINUTES * 60 * 1000,
+    };
+    setRedemptions((prev) => [r, ...prev]);
+    setShowQR(r);
+  }
+
+  function completeRedemption(id) {
+    setRedemptions((prev) => prev.map((r) => (r.id === id ? { ...r, status: "completed", completedAt: now() } : r)));
+    setShowQR(null);
+  }
+  function cancelRedemption(id) {
+    const r = redemptions.find((x) => x.id === id);
+    if (r && r.status === "pending") {
+      // refund points
+      const reward = rewards.find((rw) => rw.id === r.rewardId);
+      if (reward) addPoints(r.userId, reward.cost, `Refund: ${reward.name}`);
+    }
+    setRedemptions((prev) => prev.map((x) => (x.id === id ? { ...x, status: "canceled" } : x)));
+    setShowQR(null);
+  }
+
+  const activeRewards = rewards.filter((r) => r.active);
+
+  return (
+    <div className="min-h-screen bg-neutral-50 text-neutral-900">
+      <header className="sticky top-0 z-10 bg-white/80 backdrop-blur border-b border-neutral-200">
+        <div className="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="size-10 rounded-2xl bg-black text-white grid place-items-center"><Gift size={20} /></div>
+            <div>
+              <h1 className="text-lg font-semibold leading-tight">{brand.name}</h1>
+              <div className="text-xs text-neutral-500">{brand.address} • {brand.phone}</div>
+            </div>
+          </div>
+          <nav className="flex items-center gap-2">
+            <Button className={`${tab === "patient" ? "bg-black text-white" : "bg-white"}`} onClick={() => setTab("patient")}>
+              <User className="mr-2" size={16} /> Patient
+            </Button>
+            <Button className={`${tab === "admin" ? "bg-black text-white" : "bg-white"}`} onClick={() => setTab("admin")}>
+              <ShieldCheck className="mr-2" size={16} /> Admin
+            </Button>
+          </nav>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 py-6">
+        {tab === "patient" ? (
+          <PatientArea
+            brand={brand}
+            currentUser={currentUser}
+            onSignIn={signIn}
+            onSignOut={() => setCurrentUserId(null)}
+            rewards={activeRewards}
+            allRewards={rewards}
+            users={users}
+            redemptions={redemptions}
+            onRedeem={createRedemption}
+          />
+        ) : (
+          <AdminArea
+            brand={brand}
+            setBrand={setBrand}
+            users={users}
+            setUsers={setUsers}
+            rewards={rewards}
+            setRewards={setRewards}
+            redemptions={redemptions}
+            setRedemptions={setRedemptions}
+            onAddPoints={addPoints}
+            onComplete={completeRedemption}
+            onCancel={cancelRedemption}
+            adminMode={adminMode}
+            setAdminMode={setAdminMode}
+          />
+        )}
+      </main>
+
+      {/* QR Modal */}
+      {showQR && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm grid place-items-center p-4">
+          <Card className="max-w-md w-full p-6">
+            <div className="flex items-center gap-2 mb-4">
+              <QrCode size={20} />
+              <h3 className="font-semibold">Show this code at checkout</h3>
+            </div>
+            <QRContent redemption={showQR} rewards={rewards} />
+            <div className="mt-6 flex items-center justify-end gap-2">
+              <Button className="bg-white" onClick={() => setShowQR(null)}>
+                Close
+              </Button>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      <footer className="py-10" />
+    </div>
+  );
+}
+
+function PatientArea({ brand, currentUser, onSignIn, onSignOut, rewards, allRewards, users, redemptions, onRedeem }) {
+  const [handle, setHandle] = useState("");
+  const [name, setName] = useState("");
+
+  const myRedemptions = useMemo(() => (currentUser ? redemptions.filter((r) => r.userId === currentUser.id) : []), [redemptions, currentUser]);
+
+  return (
+    <div className="grid md:grid-cols-3 gap-6">
+      <div className="md:col-span-2 space-y-6">
+        {!currentUser ? (
+          <Card className="p-6">
+            <div className="flex items-center gap-2 mb-4"><LogIn size={18} /><h3 className="font-semibold">Sign in to your rewards</h3></div>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs text-neutral-500">Phone or Email</label>
+                <Input placeholder="e.g. 931-555-1212" value={handle} onChange={(e) => setHandle(e.target.value.trim())} />
+              </div>
+              <div>
+                <label className="text-xs text-neutral-500">Name (optional)</label>
+                <Input placeholder="Jane Doe" value={name} onChange={(e) => setName(e.target.value)} />
+              </div>
+            </div>
+            <div className="mt-4 flex items-center gap-2">
+              <Button className="bg-black text-white" onClick={() => handle && onSignIn(handle, name)}>
+                <LogIn size={16} className="mr-2" /> Continue
+              </Button>
+            </div>
+            <p className="text-xs text-neutral-500 mt-3">New here? We'll create your profile automatically.</p>
+          </Card>
+        ) : (
+          <>
+            <Card className="p-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-sm text-neutral-500">Welcome</div>
+                  <div className="text-xl font-semibold">{currentUser.name || currentUser.handle}</div>
+                </div>
+                <div className="text-right">
+                  <div className="flex items-center justify-end gap-2 text-2xl font-bold">
+                    <Coins size={22} /> {currentUser.points || 0}
+                  </div>
+                  <div className="text-xs text-neutral-500">points</div>
+                </div>
+              </div>
+              <div className="mt-4 flex items-center gap-2">
+                <Button className="bg-white" onClick={onSignOut}><LogOut size={16} className="mr-2"/>Sign out</Button>
+              </div>
+            </Card>
+
+            <Card className="p-6">
+              <div className="flex items-center gap-2 mb-3"><Gift size={18} /><h3 className="font-semibold">Available rewards</h3></div>
+              <div className="grid sm:grid-cols-2 gap-4">
+                {rewards.map((rw) => (
+                  <div key={rw.id} className="border border-neutral-200 rounded-2xl p-4">
+                    <div className="font-medium">{rw.name}</div>
+                    <div className="text-sm text-neutral-600">{rw.description}</div>
+                    <div className="mt-2 flex items-center justify-between">
+                      <Pill><Coins size={14}/> {rw.cost}</Pill>
+                      <Button
+                        className={`text-sm ${ (currentUser.points || 0) >= rw.cost ? "bg-black text-white" : "bg-neutral-100 text-neutral-400 cursor-not-allowed"}`}
+                        onClick={() => (currentUser.points || 0) >= rw.cost && onRedeem(currentUser.id, rw)}
+                        disabled={(currentUser.points || 0) < rw.cost}
+                      >
+                        Redeem
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          </>
+        )}
+      </div>
+
+      <div className="space-y-6">
+        <Card className="p-6">
+          <div className="flex items-center gap-2 mb-3"><Coins size={18}/><h3 className="font-semibold">How to earn points</h3></div>
+          <ul className="list-disc pl-5 text-sm text-neutral-700 space-y-2">
+            <li>$1 spent = 1 point (typical). Actual promotions may vary.</li>
+            <li>Bonus: refer a friend (ask front desk).</li>
+            <li>Leave a verified review for surprise points.</li>
+          </ul>
+          <p className="text-xs text-neutral-500 mt-3">*Final eligibility determined by clinic policies.</p>
+        </Card>
+
+        {currentUser && (
+          <Card className="p-6">
+            <div className="flex items-center gap-2 mb-3"><QrCode size={18}/><h3 className="font-semibold">Your recent activity</h3></div>
+            <div className="space-y-3 max-h-72 overflow-auto pr-1">
+              {myRedemptions.length === 0 && <div className="text-sm text-neutral-500">No activity yet.</div>}
+              {myRedemptions.map((r) => (
+                <div key={r.id} className="flex items-center justify-between text-sm">
+                  <div className="truncate">
+                    <div className="font-medium">
+                      {r.rewardId ? (r.note ? r.note : ("Redeem • " + (getRewardName(r.rewardId, allRewards)))) : (r.note || "Points adjustment")}
+                    </div>
+                    <div className="text-xs text-neutral-500">{new Date(r.createdAt).toLocaleString()}</div>
+                  </div>
+                  <StatusBadge status={r.status} />
+                </div>
+              ))}
+            </div>
+          </Card>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function getRewardName(id, rewards) {
+  return (rewards.find((rw) => rw.id === id) || {}).name || "Reward";
+}
+
+function StatusBadge({ status }) {
+  if (status === "completed") return <Pill className="bg-green-50 border-green-200 text-green-700"><CheckCircle2 size={14}/> Completed</Pill>;
+  if (status === "pending") return <Pill className="bg-amber-50 border-amber-200 text-amber-700"><QrCode size={14}/> Pending</Pill>;
+  if (status === "expired") return <Pill className="bg-neutral-100">Expired</Pill>;
+  if (status === "canceled") return <Pill className="bg-rose-50 border-rose-200 text-rose-700"><XCircle size={14}/> Canceled</Pill>;
+  return <Pill>Note</Pill>;
+}
+
+function QRContent({ redemption, rewards }) {
+  const payload = useMemo(() => ({
+    type: "reward-redemption",
+    code: redemption.code,
+    rewardId: redemption.rewardId,
+    createdAt: redemption.createdAt,
+    expiresAt: redemption.expiresAt,
+  }), [redemption]);
+
+  const reward = rewards.find((r) => r.id === redemption.rewardId);
+  const expired = Date.now() > redemption.expiresAt;
+
+  return (
+    <div>
+      <div className="text-sm text-neutral-600">{reward?.name}</div>
+      <div className="text-xs text-neutral-500 mb-4">Expires {new Date(redemption.expiresAt).toLocaleTimeString()} (in {Math.max(0, Math.ceil((redemption.expiresAt - Date.now())/60000))} min)</div>
+      <div className="grid place-items-center py-3">
+        <QRCode value={JSON.stringify(payload)} size={160} />
+      </div>
+      <div className="mt-3 p-3 bg-neutral-50 border border-neutral-200 rounded-xl flex items-center justify-between">
+        <code className="text-xs break-all">{redemption.code}</code>
+        <Button className="text-xs" onClick={() => navigator.clipboard.writeText(redemption.code)}><ClipboardCopy size={14} className="mr-1"/>Copy</Button>
+      </div>
+      {expired && <div className="mt-3 text-xs text-rose-600">This code is expired. Close and redeem again.</div>}
+    </div>
+  );
+}
+
+function AdminArea({ brand, setBrand, users, setUsers, rewards, setRewards, redemptions, setRedemptions, onAddPoints, onComplete, onCancel, adminMode, setAdminMode }) {
+  const [pin, setPin] = useState("");
+  const [selectedUser, setSelectedUser] = useState("");
+  const [pointsDelta, setPointsDelta] = useState("");
+  const [rwName, setRwName] = useState("");
+  const [rwCost, setRwCost] = useState("");
+  const [rwDesc, setRwDesc] = useState("");
+  const [codeToValidate, setCodeToValidate] = useState("");
+
+  function unlock() {
+    if (pin === ADMIN_PIN) setAdminMode(true);
+    else alert("Incorrect PIN (demo: 2468)");
+  }
+
+  function lock() { setAdminMode(false); setPin(""); }
+
+  const pending = redemptions.filter((r) => r.status === "pending");
+  const completed = redemptions.filter((r) => r.status === "completed");
+
+  function addReward() {
+    if (!rwName || !rwCost) return;
+    const item = { id: uid("REWARD"), name: rwName, cost: Math.max(1, parseInt(rwCost, 10) || 1), description: rwDesc, active: true };
+    setRewards([item, ...rewards]);
+    setRwName(""); setRwCost(""); setRwDesc("");
+  }
+
+  function toggleReward(id) {
+    setRewards(rewards.map((r) => (r.id === id ? { ...r, active: !r.active } : r)));
+  }
+
+  function removeReward(id) {
+    if (!confirm("Delete this reward?")) return;
+    setRewards(rewards.filter((r) => r.id !== id));
+  }
+
+  function validateCode() {
+    const match = redemptions.find((r) => r.code === codeToValidate);
+    if (!match) return alert("Code not found.");
+    if (match.status !== "pending") return alert(`Code is ${match.status}.`);
+    if (Date.now() > match.expiresAt) return alert("Code is expired.");
+    onComplete(match.id);
+    alert("Redemption completed.");
+    setCodeToValidate("");
+  }
+
+  function exportJSON() {
+    const blob = new Blob([JSON.stringify({ brand, users, rewards, redemptions }, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "skin-refinery-rewards-export.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function importJSON(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(reader.result);
+        if (data.brand) setBrand(data.brand);
+        if (Array.isArray(data.users)) setUsers(data.users);
+        if (Array.isArray(data.rewards)) setRewards(data.rewards);
+        if (Array.isArray(data.redemptions)) setRedemptions(data.redemptions);
+        alert("Import successful.");
+      } catch (err) {
+        alert("Invalid file.");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function resetDemo() {
+    if (!confirm("Reset all local data?")) return;
+    setUsers([]);
+    setRewards(defaultRewards);
+    setRedemptions([]);
+    setBrand({ name: "The Skin Refinery Rewards", address: "121 Market St E, Fayetteville, TN 37334", phone: "931-330-2001" });
+    localStorage.clear();
+  }
+
+  return (
+    <div className="grid lg:grid-cols-3 gap-6">
+      <div className="lg:col-span-2 space-y-6">
+        {!adminMode ? (
+          <Card className="p-6">
+            <div className="flex items-center gap-2 mb-4"><ShieldCheck size={18} /><h3 className="font-semibold">Admin access</h3></div>
+            <div className="sm:flex items-end gap-3">
+              <div className="sm:w-64">
+                <label className="text-xs text-neutral-500">Enter PIN</label>
+                <Input type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="••••" />
+              </div>
+              <Button className="bg-black text-white" onClick={unlock}><LogIn size={16} className="mr-2"/>Unlock</Button>
+            </div>
+            <p className="text-xs text-neutral-500 mt-3">Demo PIN: 2468</p>
+          </Card>
+        ) : (
+          <>
+            <Card className="p-6">
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2"><Settings size={18} /><h3 className="font-semibold">Clinic & data</h3></div>
+                <div className="flex items-center gap-2">
+                  <Button onClick={exportJSON}><Save size={16} className="mr-2"/>Export JSON</Button>
+                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl border border-neutral-200 hover:shadow cursor-pointer">
+                    <input type="file" accept="application/json" className="hidden" onChange={importJSON} />
+                    Import JSON
+                  </label>
+                  <Button className="bg-white" onClick={lock}><LogOut size={16} className="mr-2"/>Lock</Button>
+                </div>
+              </div>
+              <div className="grid sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="text-xs text-neutral-500">Program name</label>
+                  <Input value={brand.name} onChange={(e) => setBrand({ ...brand, name: e.target.value })} />
+                </div>
+                <div>
+                  <label className="text-xs text-neutral-500">Address</label>
+                  <Input value={brand.address} onChange={(e) => setBrand({ ...brand, address: e.target.value })} />
+                </div>
+                <div>
+                  <label className="text-xs text-neutral-500">Phone</label>
+                  <Input value={brand.phone} onChange={(e) => setBrand({ ...brand, phone: e.target.value })} />
+                </div>
+              </div>
+              <div className="mt-3 flex items-center gap-2">
+                <Button className="bg-rose-50 border-rose-200 text-rose-700" onClick={resetDemo}>Reset demo data</Button>
+              </div>
+            </Card>
+
+            <Card className="p-6">
+              <div className="flex items-center gap-2 mb-4"><Coins size={18}/><h3 className="font-semibold">Add/Subtract points</h3></div>
+              <div className="grid sm:grid-cols-4 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="text-xs text-neutral-500">Select user</label>
+                  <select value={selectedUser} onChange={(e) => setSelectedUser(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-neutral-300">
+                    <option value="">—</option>
+                    {users.map((u) => (
+                      <option key={u.id} value={u.id}>{u.name || u.handle} • {u.points || 0} pts</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-xs text-neutral-500">Points (+ / -)</label>
+                  <Input value={pointsDelta} onChange={(e) => setPointsDelta(e.target.value)} placeholder="e.g. 150 or -50" />
+                </div>
+                <div className="flex items-end">
+                  <Button className="bg-black text-white w-full" onClick={() => selectedUser && pointsDelta && onAddPoints(selectedUser, parseInt(pointsDelta, 10) || 0)}>
+                    Apply
+                  </Button>
+                </div>
+              </div>
+            </Card>
+
+            <Card className="p-6">
+              <div className="flex items-center gap-2 mb-4"><QrCode size={18}/><h3 className="font-semibold">Validate a code</h3></div>
+              <div className="grid sm:grid-cols-4 gap-3">
+                <div className="sm:col-span-3">
+                  <label className="text-xs text-neutral-500">Enter code</label>
+                  <Input value={codeToValidate} onChange={(e) => setCodeToValidate(e.target.value)} placeholder="Paste scanned code" />
+                </div>
+                <div className="flex items-end">
+                  <Button className="bg-black text-white w-full" onClick={validateCode}>Validate</Button>
+                </div>
+              </div>
+              <div className="mt-4 text-xs text-neutral-500">Pending redemptions are also listed below for quick approve/cancel.</div>
+            </Card>
+
+            <Card className="p-6">
+              <div className="flex items-center gap-2 mb-4"><Gift size={18}/><h3 className="font-semibold">Manage rewards</h3></div>
+              <div className="grid sm:grid-cols-5 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="text-xs text-neutral-500">Reward name</label>
+                  <Input value={rwName} onChange={(e) => setRwName(e.target.value)} />
+                </div>
+                <div>
+                  <label className="text-xs text-neutral-500">Cost (points)</label>
+                  <Input type="number" value={rwCost} onChange={(e) => setRwCost(e.target.value)} />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="text-xs text-neutral-500">Description</label>
+                  <Input value={rwDesc} onChange={(e) => setRwDesc(e.target.value)} />
+                </div>
+              </div>
+              <div className="mt-3"><Button className="bg-black text-white" onClick={addReward}><Plus size={16} className="mr-2"/>Add reward</Button></div>
+
+              <div className="mt-4 grid sm:grid-cols-2 gap-3">
+                {rewards.map((rw) => (
+                  <div key={rw.id} className="border border-neutral-200 rounded-2xl p-4 flex items-center justify-between">
+                    <div>
+                      <div className="font-medium">{rw.name}</div>
+                      <div className="text-xs text-neutral-500">{rw.description}</div>
+                      <div className="mt-1"><Pill><Coins size={14}/> {rw.cost} pts</Pill></div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button onClick={() => toggleReward(rw.id)} className={rw.active ? "bg-white" : "bg-amber-50 border-amber-200 text-amber-700"}>
+                        {rw.active ? "Active" : "Inactive"}
+                      </Button>
+                      <Button onClick={() => removeReward(rw.id)} className="bg-rose-50 border-rose-200 text-rose-700"><Trash2 size={16} className="mr-2"/>Delete</Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          </>
+        )}
+      </div>
+
+      <div className="space-y-6">
+        <Card className="p-6">
+          <div className="flex items-center gap-2 mb-3"><QrCode size={18}/><h3 className="font-semibold">Pending redemptions</h3></div>
+          <div className="space-y-3 max-h-72 overflow-auto pr-1">
+            {pending.length === 0 && <div className="text-sm text-neutral-500">None</div>}
+            {pending.map((r) => (
+              <div key={r.id} className="border border-neutral-200 rounded-xl p-3">
+                <div className="text-sm font-medium">{getRewardName(r.rewardId, rewards)}</div>
+                <div className="text-xs text-neutral-500">{new Date(r.createdAt).toLocaleString()}</div>
+                <div className="mt-2 flex items-center justify-between">
+                  <code className="text-[11px] break-all mr-2">{r.code}</code>
+                  <div className="flex items-center gap-2">
+                    <Button className="bg-black text-white text-xs" onClick={() => onComplete(r.id)}><CheckCircle2 size={14} className="mr-1"/>Approve</Button>
+                    <Button className="bg-rose-50 border-rose-200 text-rose-700 text-xs" onClick={() => onCancel(r.id)}><XCircle size={14} className="mr-1"/>Cancel</Button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+
+        <Card className="p-6">
+          <div className="flex items-center gap-2 mb-3"><CheckCircle2 size={18}/><h3 className="font-semibold">Completed</h3></div>
+          <div className="space-y-3 max-h-72 overflow-auto pr-1">
+            {completed.length === 0 && <div className="text-sm text-neutral-500">None</div>}
+            {completed.map((r) => (
+              <div key={r.id} className="flex items-center justify-between text-sm">
+                <div>
+                  <div className="font-medium">{getRewardName(r.rewardId, rewards)}</div>
+                  <div className="text-xs text-neutral-500">{new Date(r.completedAt || r.createdAt).toLocaleString()}</div>
+                </div>
+                <StatusBadge status={r.status} />
+              </div>
+            ))}
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
